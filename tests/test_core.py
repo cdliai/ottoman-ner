@@ -89,6 +89,23 @@ def test_train_evaluate_predict_roundtrip(tiny_model_dir, conll_file, tmp_path):
         assert 0.0 <= ent["confidence"] <= 1.0
 
 
+def test_train_from_config_accepts_a_json_path(tiny_model_dir, conll_file, tmp_path):
+    # the README passes a file path, not a dict
+    config_path = tmp_path / "training.json"
+    config_path.write_text(json.dumps({
+        "model": {"model_name_or_path": str(tiny_model_dir)},
+        "data": {"train_file": str(conll_file), "dev_file": str(conll_file)},
+        "training": {
+            "output_dir": str(tmp_path / "from-path"),
+            "num_train_epochs": 1,
+            "eval_strategy": "epoch",
+            "save_strategy": "epoch",
+            "report_to": [],
+        },
+    }), encoding="utf-8")
+    assert "eval_f1" in OttomanNER().train_from_config(str(config_path))
+
+
 def test_legacy_evaluation_strategy_key_still_accepted(tiny_model_dir, conll_file, tmp_path):
     # configs written for older releases use "evaluation_strategy"
     ner = OttomanNER()

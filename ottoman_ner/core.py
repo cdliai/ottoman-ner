@@ -8,7 +8,7 @@ import torch
 import inspect
 import json
 import logging
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Union
 from pathlib import Path
 from transformers import (
     AutoTokenizer, AutoModelForTokenClassification, 
@@ -321,8 +321,12 @@ class OttomanNER:
         
         return results
     
-    def train_from_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
-        """Train a model from configuration."""
+    def train_from_config(self, config: Union[Dict[str, Any], str, Path]) -> Dict[str, Any]:
+        """Train a model from a config dict or the path to a JSON config file."""
+        if not isinstance(config, dict):
+            with open(config, "r", encoding="utf-8") as f:
+                config = json.load(f)
+
         logger.info("🚂 Starting training...")
         
         # Extract configuration
