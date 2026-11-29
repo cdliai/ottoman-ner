@@ -109,3 +109,24 @@ def test_legacy_evaluation_strategy_key_still_accepted(tiny_model_dir, conll_fil
 def test_predict_requires_loaded_model():
     with pytest.raises(ValueError):
         OttomanNER().predict("Sultan Mehmed")
+
+
+def test_predict_labels_every_word_of_long_text(tiny_model_dir):
+    """Text longer than the model window used to get 'O' past the cut-off."""
+    ner = OttomanNER()
+    ner.load_model(str(tiny_model_dir))
+    ner.tokenizer.model_max_length = 16  # force several windows
+
+    words = ("sultan mehmed istanbul'a geldi paşa edirne'de kaldı " * 8).split()
+    labels, confidences = ner._predict_word_labels(words)
+
+    assert len(labels) == len(confidences) == len(words)
+    assert all(c > 0.0 for c in confidences), "every word should get a real prediction"
+
+    # windowing must not change results for text that fits in one window
+    short = words[:5]
+    ner.tokenizer.model_max_length = 512
+    full, _ = ner._predict_word_labels(short)
+    ner.tokenizer.model_max_length = 16
+    windowed, _ = ner._predict_word_labels(short)
+    assert windowed == full

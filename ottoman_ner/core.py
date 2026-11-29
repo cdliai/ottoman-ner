@@ -116,6 +116,65 @@ class OttomanNER:
         
         logger.info(f"✅ Model loaded from {model_identifier}")
     
+    def _max_input_length(self) -> int:
+        """Longest input (in subword tokens) the loaded model accepts."""
+        limit = getattr(self.model.config, "max_position_embeddings", None) or 512
+        tokenizer_limit = getattr(self.tokenizer, "model_max_length", None)
+        # tokenizers without a configured limit report a huge sentinel value
+        if tokenizer_limit and tokenizer_limit < 100_000:
+            limit = min(limit, tokenizer_limit)
+        return int(limit)
+
+    def _predict_word_labels(self, tokens: List[str], batch_size: int = 8):
+        """Return one (label, confidence) per word, for texts of any length.
+
+        Text longer than the model's input limit is split into overlapping
+        windows; previously everything past the first window was silently
+        labelled "O". Each word takes the prediction from the first window
+        that contains its first subword.
+        """
+        max_length = self._max_input_length()
+        encoding = self.tokenizer(
+            tokens,
+            is_split_into_words=True,
+            truncation=True,
+            max_length=max_length,
+            stride=min(64, max_length // 4),
+            return_overflowing_tokens=True,
+            padding=True,
+            return_tensors="pt",
+        )
+        n_windows = encoding["input_ids"].shape[0]
+        model_keys = [k for k in ("input_ids", "attention_mask", "token_type_ids") if k in encoding]
+
+        labels = ["O"] * len(tokens)
+        confidences = [0.0] * len(tokens)
+        seen = [False] * len(tokens)
+
+        for start in range(0, n_windows, batch_size):
+            batch = {k: encoding[k][start:start + batch_size].to(self.device) for k in model_keys}
+            with torch.no_grad():
+                probabilities = torch.softmax(self.model(**batch).logits, dim=-1)
+            predicted_ids = probabilities.argmax(dim=-1)
+
+            for offset in range(probabilities.shape[0]):
+                word_ids = encoding.word_ids(batch_index=start + offset)
+                previous_word_id = None
+                for idx, word_id in enumerate(word_ids):
+                    if word_id is None or word_id == previous_word_id:
+                        continue
+                    previous_word_id = word_id
+                    if seen[word_id]:
+                        continue
+                    label_id = predicted_ids[offset][idx].item()
+                    labels[word_id] = self.id2label.get(label_id, "O")
+                    confidences[word_id] = probabilities[offset][idx][label_id].item()
+                    seen[word_id] = True
+
+        if not all(seen):
+            logger.debug("Some words produced no subword tokens; labelled them 'O'.")
+        return labels, confidences
+
     def predict(self, text: str) -> List[Dict[str, Any]]:
         """Make predictions on a single text."""
         if not self.model or not self.tokenizer:
@@ -126,52 +185,7 @@ class OttomanNER:
         if not tokens:
             return []
 
-        inputs = self.tokenizer(
-            tokens,
-            is_split_into_words=True,
-            return_tensors="pt",
-            truncation=True,
-            padding=True
-        )
-
-        word_ids = inputs.word_ids(batch_index=0)
-
-        # Move to device
-        inputs = {k: v.to(self.device) for k, v in inputs.items()}
-
-        # Predict
-        with torch.no_grad():
-            outputs = self.model(**inputs)
-            logits = outputs.logits
-            predicted_token_ids = torch.argmax(logits, dim=-1)[0]
-            probabilities = torch.nn.functional.softmax(logits, dim=-1)[0]
-
-        predicted_labels = []
-        token_confidences = []
-
-        previous_word_id = None
-        for idx, word_id in enumerate(word_ids):
-            if word_id is None or word_id == previous_word_id:
-                continue
-
-            label_id = predicted_token_ids[idx].item()
-            label = self.id2label.get(label_id, "O")
-            confidence = probabilities[idx][label_id].item()
-
-            predicted_labels.append(label)
-            token_confidences.append(confidence)
-            previous_word_id = word_id
-
-        # Safety check for alignment
-        if len(predicted_labels) != len(tokens):
-            logger.debug(
-                "Token alignment mismatch detected. Falling back to 'O' labels for missing tokens."
-            )
-            pad_length = len(tokens) - len(predicted_labels)
-            predicted_labels.extend(["O"] * max(pad_length, 0))
-            token_confidences.extend([0.0] * max(pad_length, 0))
-            predicted_labels = predicted_labels[:len(tokens)]
-            token_confidences = token_confidences[:len(tokens)]
+        predicted_labels, token_confidences = self._predict_word_labels(tokens)
 
         # Extract entities with averaged confidence over their tokens
         entities = []
