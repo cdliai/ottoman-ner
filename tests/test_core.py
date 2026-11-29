@@ -7,6 +7,7 @@ a checkpoint, so they run on CPU in a few seconds.
 import json
 
 import pytest
+import torch
 
 transformers = pytest.importorskip("transformers")
 
@@ -24,24 +25,52 @@ kaldı O
 """
 
 
+def _wordpiece_tokenizer(vocab):
+    """A real WordPiece tokenizer for ``vocab``, built the same way on any
+    transformers version (BertTokenizerFast(vocab_file=...) is ignored in v5)."""
+    from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+
+    ids = {tok: i for i, tok in enumerate(vocab)}
+    tk = Tokenizer(models.WordPiece(ids, unk_token="[UNK]"))
+    tk.normalizer = normalizers.BertNormalizer(lowercase=True)
+    tk.pre_tokenizer = pre_tokenizers.BertPreTokenizer()
+    tk.post_processor = processors.TemplateProcessing(
+        single="[CLS] $A [SEP]",
+        pair="[CLS] $A [SEP] $B [SEP]",
+        special_tokens=[("[CLS]", ids["[CLS]"]), ("[SEP]", ids["[SEP]"])],
+    )
+    return PreTrainedTokenizerFast(
+        tokenizer_object=tk, unk_token="[UNK]", pad_token="[PAD]",
+        cls_token="[CLS]", sep_token="[SEP]", mask_token="[MASK]",
+    )
+
+
+VOCAB = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]",
+         "sultan", "mehmed", "istanbul", "'", "a", "geldi", "paşa",
+         "edirne", "de", "kaldı", "##a", "##de"]
+
+
 @pytest.fixture
 def tiny_model_dir(tmp_path):
-    from transformers import BertConfig, BertForTokenClassification, BertTokenizerFast
-
-    words = ["sultan", "mehmed", "istanbul", "'", "a", "geldi", "paşa",
-             "edirne", "de", "kaldı"]
-    vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"] + words
-    vocab_file = tmp_path / "vocab.txt"
-    vocab_file.write_text("\n".join(vocab), encoding="utf-8")
+    from transformers import BertConfig, BertForTokenClassification
 
     out = tmp_path / "tiny-bert"
-    BertTokenizerFast(vocab_file=str(vocab_file)).save_pretrained(out)
+    _wordpiece_tokenizer(VOCAB).save_pretrained(out)
     config = BertConfig(
-        vocab_size=len(vocab), hidden_size=16, num_hidden_layers=1,
+        vocab_size=len(VOCAB), hidden_size=16, num_hidden_layers=1,
         num_attention_heads=2, intermediate_size=32, max_position_embeddings=64,
     )
     BertForTokenClassification(config).save_pretrained(out)
     return out
+
+
+def test_fixture_tokenizer_knows_the_words(tiny_model_dir):
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(str(tiny_model_dir))
+    ids = tok("Sultan Mehmed İstanbul'a geldi")["input_ids"]
+    assert tok.unk_token_id not in ids, "fixture words must not all be [UNK]"
 
 
 @pytest.fixture
@@ -140,14 +169,58 @@ def test_predict_labels_every_word_of_long_text(tiny_model_dir):
 
     words = ("sultan mehmed istanbul'a geldi paşa edirne'de kaldı " * 8).split()
     labels, confidences = ner._predict_word_labels(words)
-
     assert len(labels) == len(confidences) == len(words)
-    assert all(c > 0.0 for c in confidences), "every word should get a real prediction"
+    assert all(c > 0.0 for c in confidences)
 
-    # windowing must not change results for text that fits in one window
-    short = words[:5]
+
+class _ContextFreeModel(torch.nn.Module):
+    """Logits depend only on each token id, never on its neighbours."""
+
+    def __init__(self, num_labels, config):
+        super().__init__()
+        self.num_labels = num_labels
+        self.config = config  # _max_input_length reads max_position_embeddings
+
+    def forward(self, input_ids, attention_mask=None, token_type_ids=None):
+        logits = torch.nn.functional.one_hot(input_ids % self.num_labels, self.num_labels)
+        return type("Out", (), {"logits": logits.float() * 5})()
+
+
+def test_windowing_keeps_word_label_alignment(tiny_model_dir):
+    """With a context-free model, many small windows must give exactly the
+    same per-word labels as one big window."""
+    ner = OttomanNER()
+    ner.load_model(str(tiny_model_dir))
+    ner.model = _ContextFreeModel(len(ner.id2label), ner.model.config)
+    ner.id2label = {i: f"L{i}" for i in range(len(ner.id2label))}
+
+    words = ("sultan mehmed istanbul'a geldi paşa edirne'de kaldı " * 12).split()
     ner.tokenizer.model_max_length = 512
-    full, _ = ner._predict_word_labels(short)
+    single, _ = ner._predict_word_labels(words)
     ner.tokenizer.model_max_length = 16
-    windowed, _ = ner._predict_word_labels(short)
-    assert windowed == full
+    windowed, _ = ner._predict_word_labels(words, batch_size=3)
+    assert windowed == single
+
+
+def test_max_input_length_for_roberta_style_models():
+    from transformers import RobertaConfig, RobertaForTokenClassification
+
+    ner = OttomanNER()
+    ner.model = RobertaForTokenClassification(RobertaConfig(
+        vocab_size=50, hidden_size=16, num_hidden_layers=1, num_attention_heads=2,
+        intermediate_size=32, max_position_embeddings=66, pad_token_id=1,
+    ))
+    ner.tokenizer = type("Tok", (), {"model_max_length": int(1e30)})()
+    # 66 configured positions, 2 reserved for padding/offset
+    assert ner._max_input_length() == 64
+
+
+def test_warmup_kwargs_precedence():
+    from ottoman_ner import core
+
+    assert core._warmup_kwargs({"warmup_steps": 50}) == {"warmup_steps": 50}
+    # warmup_steps 0 means "use the ratio", as in transformers 4.x
+    kwargs = core._warmup_kwargs({"warmup_steps": 0, "warmup_ratio": 0.2})
+    assert kwargs in ({"warmup_ratio": 0.2}, {"warmup_steps": 0.2})
+    full = core._warmup_kwargs({"warmup_ratio": 1.0})
+    assert full in ({"warmup_ratio": 1.0}, {"warmup_steps": 0.999})
