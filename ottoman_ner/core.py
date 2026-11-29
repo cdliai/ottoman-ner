@@ -5,6 +5,7 @@ Simple and unified interface for Ottoman Turkish Named Entity Recognition.
 """
 
 import torch
+import inspect
 import json
 import logging
 from typing import List, Dict, Optional, Any
@@ -20,6 +21,36 @@ from seqeval.metrics import classification_report, f1_score, precision_score, re
 logger = logging.getLogger(__name__)
 
 DEFAULT_PRETRAINED_MODEL = "fatihburakkaragoz/ottoman-ner-latin"
+
+
+def _accepts(func, name: str) -> bool:
+    """True if ``func`` takes a keyword argument called ``name``."""
+    return name in inspect.signature(func).parameters
+
+
+# transformers 4.46 renamed TrainingArguments(evaluation_strategy=...) to
+# eval_strategy and Trainer(tokenizer=...) to processing_class; v5 dropped
+# the old names. Pick whichever the installed version understands.
+_EVAL_STRATEGY_ARG = (
+    "eval_strategy" if _accepts(TrainingArguments.__init__, "eval_strategy")
+    else "evaluation_strategy"
+)
+_TOKENIZER_ARG = (
+    "processing_class" if _accepts(Trainer.__init__, "processing_class")
+    else "tokenizer"
+)
+# v5 also dropped warmup_ratio; warmup_steps now takes a float in [0, 1)
+# meaning the same thing.
+_HAS_WARMUP_RATIO = _accepts(TrainingArguments.__init__, "warmup_ratio")
+
+
+def _warmup_kwargs(training_config: Dict[str, Any]) -> Dict[str, Any]:
+    if "warmup_steps" in training_config:
+        return {"warmup_steps": training_config["warmup_steps"]}
+    ratio = training_config.get("warmup_ratio", 0.1)
+    if _HAS_WARMUP_RATIO:
+        return {"warmup_ratio": ratio}
+    return {"warmup_steps": float(ratio)}
 
 
 class OttomanNER:
@@ -330,11 +361,13 @@ class OttomanNER:
             per_device_eval_batch_size=training_config.get("per_device_eval_batch_size", 8),
             learning_rate=training_config.get("learning_rate", 2e-5),
             weight_decay=training_config.get("weight_decay", 0.01),
-            warmup_ratio=training_config.get("warmup_ratio", 0.1),
+            **_warmup_kwargs(training_config),
             logging_steps=training_config.get("logging_steps", 50),
             eval_steps=training_config.get("eval_steps", 100),
             save_steps=training_config.get("save_steps", 100),
-            evaluation_strategy=training_config.get("evaluation_strategy", training_config.get("eval_strategy", "steps")),
+            **{_EVAL_STRATEGY_ARG: training_config.get(
+                "eval_strategy", training_config.get("evaluation_strategy", "steps")
+            )},
             save_strategy=training_config.get("save_strategy", "steps"),
             load_best_model_at_end=training_config.get("load_best_model_at_end", True),
             metric_for_best_model=training_config.get("metric_for_best_model", "eval_f1"),
@@ -353,9 +386,9 @@ class OttomanNER:
             args=training_args,
             train_dataset=train_dataset,
             eval_dataset=eval_dataset,
-            tokenizer=self.tokenizer,
             data_collator=data_collator,
             compute_metrics=self.compute_metrics,
+            **{_TOKENIZER_ARG: self.tokenizer},
         )
         
         # Train
