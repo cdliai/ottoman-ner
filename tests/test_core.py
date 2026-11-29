@@ -224,3 +224,31 @@ def test_warmup_kwargs_precedence():
     assert kwargs in ({"warmup_ratio": 0.2}, {"warmup_steps": 0.2})
     full = core._warmup_kwargs({"warmup_ratio": 1.0})
     assert full in ({"warmup_ratio": 1.0}, {"warmup_steps": 0.999})
+
+
+def test_continuing_from_ner_checkpoint_keeps_its_labels(tiny_model_dir, tmp_path):
+    """Data missing one of the checkpoint's tags must not re-initialise the head."""
+    from transformers import AutoConfig, AutoModelForTokenClassification
+
+    labels = ["O", "B-PER", "I-PER", "B-LOC", "B-ORG"]
+    cfg = AutoConfig.from_pretrained(str(tiny_model_dir))
+    cfg.id2label = dict(enumerate(labels))
+    cfg.label2id = {l: i for i, l in enumerate(labels)}
+    cfg.num_labels = len(labels)
+    ckpt = tmp_path / "ner-ckpt"
+    AutoModelForTokenClassification.from_config(cfg).save_pretrained(ckpt)
+    for f in tiny_model_dir.iterdir():  # tokenizer files
+        if f.name.startswith(("tokenizer", "special_tokens")):
+            (ckpt / f.name).write_bytes(f.read_bytes())
+
+    data = tmp_path / "train.txt"  # no B-ORG in this data
+    data.write_text(CONLL, encoding="utf-8")
+    out = tmp_path / "continued"
+    OttomanNER().train_from_config({
+        "model": {"model_name_or_path": str(ckpt)},
+        "data": {"train_file": str(data), "dev_file": str(data)},
+        "training": {"output_dir": str(out), "num_train_epochs": 1,
+                     "eval_strategy": "epoch", "save_strategy": "epoch", "report_to": []},
+    })
+    mappings = json.loads((out / "label_mappings.json").read_text())
+    assert [mappings["id2label"][str(i)] for i in range(len(labels))] == labels

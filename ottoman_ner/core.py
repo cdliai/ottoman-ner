@@ -12,7 +12,7 @@ import logging
 from typing import List, Dict, Optional, Any, Union
 from pathlib import Path
 from transformers import (
-    AutoTokenizer, AutoModelForTokenClassification, 
+    AutoConfig, AutoTokenizer, AutoModelForTokenClassification, 
     TrainingArguments, Trainer, DataCollatorForTokenClassification
 )
 from datasets import Dataset
@@ -31,6 +31,22 @@ def _json_default(value):
     if isinstance(value, np.ndarray):
         return value.tolist()
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _checkpoint_labels(model_name: str) -> List[str]:
+    """Labels of an existing token-classification checkpoint, in id order.
+
+    Returns [] for base models (no head, or only the default LABEL_n names)
+    or if the config can't be read.
+    """
+    try:
+        id2label = AutoConfig.from_pretrained(model_name).id2label or {}
+    except Exception:
+        return []
+    labels = [id2label[i] for i in sorted(id2label, key=int)]
+    if not labels or all(str(label).startswith("LABEL_") for label in labels):
+        return []
+    return labels
 
 
 def _accepts(func, name: str) -> bool:
@@ -380,6 +396,12 @@ class OttomanNER:
                 for label in sequence:
                     if label not in label_list:
                         label_list.append(label)
+            # Continuing from an NER checkpoint whose labels already cover the
+            # data: keep its label set so the trained head is reused instead of
+            # being re-initialised because one tag is missing from this data.
+            checkpoint_labels = _checkpoint_labels(model_name)
+            if checkpoint_labels and set(label_list) <= set(checkpoint_labels):
+                label_list = checkpoint_labels
 
         if not label_list:
             label_list = list(self.default_labels)
