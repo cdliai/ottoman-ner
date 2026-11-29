@@ -6,6 +6,7 @@ Simple and unified interface for Ottoman Turkish Named Entity Recognition.
 
 import torch
 import inspect
+from collections.abc import Mapping
 import json
 import logging
 from typing import List, Dict, Optional, Any, Union
@@ -54,12 +55,17 @@ _HAS_WARMUP_RATIO = _accepts(TrainingArguments.__init__, "warmup_ratio")
 
 
 def _warmup_kwargs(training_config: Dict[str, Any]) -> Dict[str, Any]:
-    if "warmup_steps" in training_config:
-        return {"warmup_steps": training_config["warmup_steps"]}
-    ratio = training_config.get("warmup_ratio", 0.1)
+    # Same precedence as transformers 4.x: a positive warmup_steps wins,
+    # otherwise warmup_ratio applies.
+    steps = training_config.get("warmup_steps", 0) or 0
+    if steps > 0:
+        return {"warmup_steps": int(steps)}
+    ratio = float(training_config.get("warmup_ratio", 0.1))
     if _HAS_WARMUP_RATIO:
         return {"warmup_ratio": ratio}
-    return {"warmup_steps": float(ratio)}
+    # v5: warmup_steps takes a ratio only as a float in [0, 1); 1.0 would
+    # mean "one step", so cap a full-length warmup just below 1.
+    return {"warmup_steps": min(ratio, 0.999)}
 
 
 class OttomanNER:
@@ -127,7 +133,13 @@ class OttomanNER:
     
     def _max_input_length(self) -> int:
         """Longest input (in subword tokens) the loaded model accepts."""
-        limit = getattr(self.model.config, "max_position_embeddings", None) or 512
+        config = self.model.config
+        limit = getattr(config, "max_position_embeddings", None) or 512
+        # RoBERTa-style models (XLM-R, CamemBERT, ...) start position ids at
+        # padding_idx + 1, so 514 configured positions hold only 512 tokens.
+        model_type = getattr(config, "model_type", "") or ""
+        if "roberta" in model_type or model_type in ("camembert", "longformer"):
+            limit -= (getattr(config, "pad_token_id", None) or 1) + 1
         tokenizer_limit = getattr(self.tokenizer, "model_max_length", None)
         # tokenizers without a configured limit report a huge sentinel value
         if tokenizer_limit and tokenizer_limit < 100_000:
@@ -139,8 +151,8 @@ class OttomanNER:
 
         Text longer than the model's input limit is split into overlapping
         windows; previously everything past the first window was silently
-        labelled "O". Each word takes the prediction from the first window
-        that contains its first subword.
+        labelled "O". Each word takes the prediction from the window in which
+        its first subword has the most context on both sides.
         """
         max_length = self._max_input_length()
         encoding = self.tokenizer(
@@ -158,7 +170,9 @@ class OttomanNER:
 
         labels = ["O"] * len(tokens)
         confidences = [0.0] * len(tokens)
-        seen = [False] * len(tokens)
+        # how far each word's chosen occurrence sits from its window's edge;
+        # -1 = not labelled yet
+        best_margin = [-1] * len(tokens)
 
         for start in range(0, n_windows, batch_size):
             batch = {k: encoding[k][start:start + batch_size].to(self.device) for k in model_keys}
@@ -168,19 +182,24 @@ class OttomanNER:
 
             for offset in range(probabilities.shape[0]):
                 word_ids = encoding.word_ids(batch_index=start + offset)
+                positions = [i for i, w in enumerate(word_ids) if w is not None]
+                first, last = positions[0], positions[-1]
                 previous_word_id = None
                 for idx, word_id in enumerate(word_ids):
                     if word_id is None or word_id == previous_word_id:
                         continue
                     previous_word_id = word_id
-                    if seen[word_id]:
+                    # prefer the window where the word has the most context on
+                    # both sides, so the stride overlap isn't wasted
+                    margin = min(idx - first, last - idx)
+                    if margin <= best_margin[word_id]:
                         continue
                     label_id = predicted_ids[offset][idx].item()
                     labels[word_id] = self.id2label.get(label_id, "O")
                     confidences[word_id] = probabilities[offset][idx][label_id].item()
-                    seen[word_id] = True
+                    best_margin[word_id] = margin
 
-        if not all(seen):
+        if min(best_margin, default=0) < 0:
             logger.debug("Some words produced no subword tokens; labelled them 'O'.")
         return labels, confidences
 
@@ -332,7 +351,7 @@ class OttomanNER:
     
     def train_from_config(self, config: Union[Dict[str, Any], str, Path]) -> Dict[str, Any]:
         """Train a model from a config dict or the path to a JSON config file."""
-        if not isinstance(config, dict):
+        if not isinstance(config, Mapping):
             with open(config, "r", encoding="utf-8") as f:
                 config = json.load(f)
 
