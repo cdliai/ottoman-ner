@@ -341,12 +341,16 @@ class OttomanNER:
         self.label2id = {label: idx for idx, label in enumerate(label_list)}
         self.id2label = {idx: label for label, idx in self.label2id.items()}
         
-        # Initialize model with derived labels
+        # Initialize model with derived labels. When starting from a checkpoint
+        # that already has a token-classification head (e.g. a previous
+        # ottoman-ner model) with a different label count, re-initialise the
+        # head instead of failing on the shape mismatch.
         self.model = AutoModelForTokenClassification.from_pretrained(
             model_name,
             num_labels=len(self.label2id),
             id2label=self.id2label,
-            label2id=self.label2id
+            label2id=self.label2id,
+            ignore_mismatched_sizes=True,
         )
         
         # Tokenize datasets
