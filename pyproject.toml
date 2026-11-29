@@ -76,10 +76,10 @@ full = [
 ottoman-ner = "ottoman_ner.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/fbkaragoz/ottoman-ner"
-Repository = "https://github.com/fbkaragoz/ottoman-ner"
-Issues = "https://github.com/fbkaragoz/ottoman-ner/issues"
-Documentation = "https://github.com/fbkaragoz/ottoman-ner#readme"
+Homepage = "https://github.com/cdliai/ottoman-ner"
+Repository = "https://github.com/cdliai/ottoman-ner"
+Issues = "https://github.com/cdliai/ottoman-ner/issues"
+Documentation = "https://github.com/cdliai/ottoman-ner#readme"
 PyPI = "https://pypi.org/project/ottoman-ner/"
 
 [tool.setuptools.packages.find]

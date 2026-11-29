@@ -45,7 +45,7 @@ setup(
     description="Ottoman Turkish Named Entity Recognition toolkit",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url="https://github.com/fbkaragoz/ottoman-ner",
+    url="https://github.com/cdliai/ottoman-ner",
     packages=find_packages(),
     classifiers=[
         "Development Status :: 4 - Beta",
@@ -97,7 +97,7 @@ setup(
         "bert",
     ],
     project_urls={
-        "Bug Reports": "https://github.com/fbkaragoz/ottoman-ner/issues",
-        "Source": "https://github.com/fbkaragoz/ottoman-ner",
+        "Bug Reports": "https://github.com/cdliai/ottoman-ner/issues",
+        "Source": "https://github.com/cdliai/ottoman-ner",
     },
 )
