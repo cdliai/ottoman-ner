@@ -79,8 +79,12 @@ def test_train_evaluate_predict_roundtrip(tiny_model_dir, conll_file, tmp_path):
     mappings = json.loads((out_dir / "label_mappings.json").read_text())
     assert set(mappings["label2id"]) == {"B-PER", "I-PER", "B-LOC", "O"}
 
-    metrics = OttomanNER().evaluate(str(out_dir), str(conll_file))
+    eval_dir = tmp_path / "eval"
+    metrics = OttomanNER().evaluate(str(out_dir), str(conll_file), output_dir=str(eval_dir))
     assert set(metrics) == {"overall_precision", "overall_recall", "overall_f1"}
+    # the per-label report holds numpy ints from seqeval; it must still serialise
+    report = json.loads((eval_dir / "detailed_report.json").read_text())
+    assert "PER" in report
 
     ner.load_model(str(out_dir))
     entities = ner.predict("Sultan Mehmed İstanbul'a geldi")

@@ -23,6 +23,15 @@ logger = logging.getLogger(__name__)
 DEFAULT_PRETRAINED_MODEL = "fatihburakkaragoz/ottoman-ner-latin"
 
 
+def _json_default(value):
+    """json.dump fallback for numpy scalars/arrays (seqeval reports use them)."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def _accepts(func, name: str) -> bool:
     """True if ``func`` takes a keyword argument called ``name``."""
     return name in inspect.signature(func).parameters
@@ -483,12 +492,12 @@ class OttomanNER:
             output_path.mkdir(parents=True, exist_ok=True)
             
             with open(output_path / "evaluation_results.json", 'w', encoding='utf-8') as f:
-                json.dump(results, f, ensure_ascii=False, indent=2)
+                json.dump(results, f, ensure_ascii=False, indent=2, default=_json_default)
             
             # Save detailed report
             report = classification_report(all_labels, all_predictions, output_dict=True)
             with open(output_path / "detailed_report.json", 'w', encoding='utf-8') as f:
-                json.dump(report, f, ensure_ascii=False, indent=2)
+                json.dump(report, f, ensure_ascii=False, indent=2, default=_json_default)
         
         logger.info("✅ Evaluation completed!")
         return results
