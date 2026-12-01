@@ -5,12 +5,14 @@ Simple and unified interface for Ottoman Turkish Named Entity Recognition.
 """
 
 import torch
+import inspect
+from collections.abc import Mapping
 import json
 import logging
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Union
 from pathlib import Path
 from transformers import (
-    AutoTokenizer, AutoModelForTokenClassification, 
+    AutoConfig, AutoTokenizer, AutoModelForTokenClassification, 
     TrainingArguments, Trainer, DataCollatorForTokenClassification
 )
 from datasets import Dataset
@@ -20,6 +22,66 @@ from seqeval.metrics import classification_report, f1_score, precision_score, re
 logger = logging.getLogger(__name__)
 
 DEFAULT_PRETRAINED_MODEL = "fatihburakkaragoz/ottoman-ner-latin"
+
+
+def _json_default(value):
+    """json.dump fallback for numpy scalars/arrays (seqeval reports use them)."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _checkpoint_labels(model_name: str) -> List[str]:
+    """Labels of an existing token-classification checkpoint, in id order.
+
+    Returns [] for base models (no head, or only the default LABEL_n names)
+    or if the config can't be read.
+    """
+    try:
+        id2label = AutoConfig.from_pretrained(model_name).id2label or {}
+    except Exception:
+        return []
+    labels = [id2label[i] for i in sorted(id2label, key=int)]
+    if not labels or all(str(label).startswith("LABEL_") for label in labels):
+        return []
+    return labels
+
+
+def _accepts(func, name: str) -> bool:
+    """True if ``func`` takes a keyword argument called ``name``."""
+    return name in inspect.signature(func).parameters
+
+
+# transformers 4.46 renamed TrainingArguments(evaluation_strategy=...) to
+# eval_strategy and Trainer(tokenizer=...) to processing_class; v5 dropped
+# the old names. Pick whichever the installed version understands.
+_EVAL_STRATEGY_ARG = (
+    "eval_strategy" if _accepts(TrainingArguments.__init__, "eval_strategy")
+    else "evaluation_strategy"
+)
+_TOKENIZER_ARG = (
+    "processing_class" if _accepts(Trainer.__init__, "processing_class")
+    else "tokenizer"
+)
+# v5 also dropped warmup_ratio; warmup_steps now takes a float in [0, 1)
+# meaning the same thing.
+_HAS_WARMUP_RATIO = _accepts(TrainingArguments.__init__, "warmup_ratio")
+
+
+def _warmup_kwargs(training_config: Dict[str, Any]) -> Dict[str, Any]:
+    # Same precedence as transformers 4.x: a positive warmup_steps wins,
+    # otherwise warmup_ratio applies.
+    steps = training_config.get("warmup_steps", 0) or 0
+    if steps > 0:
+        return {"warmup_steps": int(steps)}
+    ratio = float(training_config.get("warmup_ratio", 0.1))
+    if _HAS_WARMUP_RATIO:
+        return {"warmup_ratio": ratio}
+    # v5: warmup_steps takes a ratio only as a float in [0, 1); 1.0 would
+    # mean "one step", so cap a full-length warmup just below 1.
+    return {"warmup_steps": min(ratio, 0.999)}
 
 
 class OttomanNER:
@@ -85,6 +147,78 @@ class OttomanNER:
         
         logger.info(f"✅ Model loaded from {model_identifier}")
     
+    def _max_input_length(self) -> int:
+        """Longest input (in subword tokens) the loaded model accepts."""
+        config = self.model.config
+        limit = getattr(config, "max_position_embeddings", None) or 512
+        # RoBERTa-style models (XLM-R, CamemBERT, ...) start position ids at
+        # padding_idx + 1, so 514 configured positions hold only 512 tokens.
+        model_type = getattr(config, "model_type", "") or ""
+        if "roberta" in model_type or model_type in ("camembert", "longformer"):
+            limit -= (getattr(config, "pad_token_id", None) or 1) + 1
+        tokenizer_limit = getattr(self.tokenizer, "model_max_length", None)
+        # tokenizers without a configured limit report a huge sentinel value
+        if tokenizer_limit and tokenizer_limit < 100_000:
+            limit = min(limit, tokenizer_limit)
+        return int(limit)
+
+    def _predict_word_labels(self, tokens: List[str], batch_size: int = 8):
+        """Return one (label, confidence) per word, for texts of any length.
+
+        Text longer than the model's input limit is split into overlapping
+        windows; previously everything past the first window was silently
+        labelled "O". Each word takes the prediction from the window in which
+        its first subword has the most context on both sides.
+        """
+        max_length = self._max_input_length()
+        encoding = self.tokenizer(
+            tokens,
+            is_split_into_words=True,
+            truncation=True,
+            max_length=max_length,
+            stride=min(64, max_length // 4),
+            return_overflowing_tokens=True,
+            padding=True,
+            return_tensors="pt",
+        )
+        n_windows = encoding["input_ids"].shape[0]
+        model_keys = [k for k in ("input_ids", "attention_mask", "token_type_ids") if k in encoding]
+
+        labels = ["O"] * len(tokens)
+        confidences = [0.0] * len(tokens)
+        # how far each word's chosen occurrence sits from its window's edge;
+        # -1 = not labelled yet
+        best_margin = [-1] * len(tokens)
+
+        for start in range(0, n_windows, batch_size):
+            batch = {k: encoding[k][start:start + batch_size].to(self.device) for k in model_keys}
+            with torch.no_grad():
+                probabilities = torch.softmax(self.model(**batch).logits, dim=-1)
+            predicted_ids = probabilities.argmax(dim=-1)
+
+            for offset in range(probabilities.shape[0]):
+                word_ids = encoding.word_ids(batch_index=start + offset)
+                positions = [i for i, w in enumerate(word_ids) if w is not None]
+                first, last = positions[0], positions[-1]
+                previous_word_id = None
+                for idx, word_id in enumerate(word_ids):
+                    if word_id is None or word_id == previous_word_id:
+                        continue
+                    previous_word_id = word_id
+                    # prefer the window where the word has the most context on
+                    # both sides, so the stride overlap isn't wasted
+                    margin = min(idx - first, last - idx)
+                    if margin <= best_margin[word_id]:
+                        continue
+                    label_id = predicted_ids[offset][idx].item()
+                    labels[word_id] = self.id2label.get(label_id, "O")
+                    confidences[word_id] = probabilities[offset][idx][label_id].item()
+                    best_margin[word_id] = margin
+
+        if min(best_margin, default=0) < 0:
+            logger.debug("Some words produced no subword tokens; labelled them 'O'.")
+        return labels, confidences
+
     def predict(self, text: str) -> List[Dict[str, Any]]:
         """Make predictions on a single text."""
         if not self.model or not self.tokenizer:
@@ -95,52 +229,7 @@ class OttomanNER:
         if not tokens:
             return []
 
-        inputs = self.tokenizer(
-            tokens,
-            is_split_into_words=True,
-            return_tensors="pt",
-            truncation=True,
-            padding=True
-        )
-
-        word_ids = inputs.word_ids(batch_index=0)
-
-        # Move to device
-        inputs = {k: v.to(self.device) for k, v in inputs.items()}
-
-        # Predict
-        with torch.no_grad():
-            outputs = self.model(**inputs)
-            logits = outputs.logits
-            predicted_token_ids = torch.argmax(logits, dim=-1)[0]
-            probabilities = torch.nn.functional.softmax(logits, dim=-1)[0]
-
-        predicted_labels = []
-        token_confidences = []
-
-        previous_word_id = None
-        for idx, word_id in enumerate(word_ids):
-            if word_id is None or word_id == previous_word_id:
-                continue
-
-            label_id = predicted_token_ids[idx].item()
-            label = self.id2label.get(label_id, "O")
-            confidence = probabilities[idx][label_id].item()
-
-            predicted_labels.append(label)
-            token_confidences.append(confidence)
-            previous_word_id = word_id
-
-        # Safety check for alignment
-        if len(predicted_labels) != len(tokens):
-            logger.debug(
-                "Token alignment mismatch detected. Falling back to 'O' labels for missing tokens."
-            )
-            pad_length = len(tokens) - len(predicted_labels)
-            predicted_labels.extend(["O"] * max(pad_length, 0))
-            token_confidences.extend([0.0] * max(pad_length, 0))
-            predicted_labels = predicted_labels[:len(tokens)]
-            token_confidences = token_confidences[:len(tokens)]
+        predicted_labels, token_confidences = self._predict_word_labels(tokens)
 
         # Extract entities with averaged confidence over their tokens
         entities = []
@@ -276,8 +365,12 @@ class OttomanNER:
         
         return results
     
-    def train_from_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
-        """Train a model from configuration."""
+    def train_from_config(self, config: Union[Dict[str, Any], str, Path]) -> Dict[str, Any]:
+        """Train a model from a config dict or the path to a JSON config file."""
+        if not isinstance(config, Mapping):
+            with open(config, "r", encoding="utf-8") as f:
+                config = json.load(f)
+
         logger.info("🚂 Starting training...")
         
         # Extract configuration
@@ -303,6 +396,12 @@ class OttomanNER:
                 for label in sequence:
                     if label not in label_list:
                         label_list.append(label)
+            # Continuing from an NER checkpoint whose labels already cover the
+            # data: keep its label set so the trained head is reused instead of
+            # being re-initialised because one tag is missing from this data.
+            checkpoint_labels = _checkpoint_labels(model_name)
+            if checkpoint_labels and set(label_list) <= set(checkpoint_labels):
+                label_list = checkpoint_labels
 
         if not label_list:
             label_list = list(self.default_labels)
@@ -310,12 +409,16 @@ class OttomanNER:
         self.label2id = {label: idx for idx, label in enumerate(label_list)}
         self.id2label = {idx: label for label, idx in self.label2id.items()}
         
-        # Initialize model with derived labels
+        # Initialize model with derived labels. When starting from a checkpoint
+        # that already has a token-classification head (e.g. a previous
+        # ottoman-ner model) with a different label count, re-initialise the
+        # head instead of failing on the shape mismatch.
         self.model = AutoModelForTokenClassification.from_pretrained(
             model_name,
             num_labels=len(self.label2id),
             id2label=self.id2label,
-            label2id=self.label2id
+            label2id=self.label2id,
+            ignore_mismatched_sizes=True,
         )
         
         # Tokenize datasets
@@ -330,11 +433,13 @@ class OttomanNER:
             per_device_eval_batch_size=training_config.get("per_device_eval_batch_size", 8),
             learning_rate=training_config.get("learning_rate", 2e-5),
             weight_decay=training_config.get("weight_decay", 0.01),
-            warmup_ratio=training_config.get("warmup_ratio", 0.1),
+            **_warmup_kwargs(training_config),
             logging_steps=training_config.get("logging_steps", 50),
             eval_steps=training_config.get("eval_steps", 100),
             save_steps=training_config.get("save_steps", 100),
-            evaluation_strategy=training_config.get("evaluation_strategy", training_config.get("eval_strategy", "steps")),
+            **{_EVAL_STRATEGY_ARG: training_config.get(
+                "eval_strategy", training_config.get("evaluation_strategy", "steps")
+            )},
             save_strategy=training_config.get("save_strategy", "steps"),
             load_best_model_at_end=training_config.get("load_best_model_at_end", True),
             metric_for_best_model=training_config.get("metric_for_best_model", "eval_f1"),
@@ -353,9 +458,9 @@ class OttomanNER:
             args=training_args,
             train_dataset=train_dataset,
             eval_dataset=eval_dataset,
-            tokenizer=self.tokenizer,
             data_collator=data_collator,
             compute_metrics=self.compute_metrics,
+            **{_TOKENIZER_ARG: self.tokenizer},
         )
         
         # Train
@@ -428,12 +533,12 @@ class OttomanNER:
             output_path.mkdir(parents=True, exist_ok=True)
             
             with open(output_path / "evaluation_results.json", 'w', encoding='utf-8') as f:
-                json.dump(results, f, ensure_ascii=False, indent=2)
+                json.dump(results, f, ensure_ascii=False, indent=2, default=_json_default)
             
             # Save detailed report
             report = classification_report(all_labels, all_predictions, output_dict=True)
             with open(output_path / "detailed_report.json", 'w', encoding='utf-8') as f:
-                json.dump(report, f, ensure_ascii=False, indent=2)
+                json.dump(report, f, ensure_ascii=False, indent=2, default=_json_default)
         
         logger.info("✅ Evaluation completed!")
         return results

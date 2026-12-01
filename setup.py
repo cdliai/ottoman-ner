@@ -45,7 +45,7 @@ setup(
     description="Ottoman Turkish Named Entity Recognition toolkit",
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url="https://github.com/fbkaragoz/ottoman-ner",
+    url="https://github.com/cdliai/ottoman-ner",
     packages=find_packages(),
     classifiers=[
         "Development Status :: 4 - Beta",
@@ -54,14 +54,14 @@ setup(
         "License :: OSI Approved :: MIT License",
         "Operating System :: OS Independent",
         "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.8",
         "Programming Language :: Python :: 3.9",
         "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
         "Topic :: Text Processing :: Linguistic",
     ],
-    python_requires=">=3.8",
+    python_requires=">=3.9",
     install_requires=requirements,
     extras_require={
         "dev": [
@@ -97,7 +97,7 @@ setup(
         "bert",
     ],
     project_urls={
-        "Bug Reports": "https://github.com/fbkaragoz/ottoman-ner/issues",
-        "Source": "https://github.com/fbkaragoz/ottoman-ner",
+        "Bug Reports": "https://github.com/cdliai/ottoman-ner/issues",
+        "Source": "https://github.com/cdliai/ottoman-ner",
     },
 )

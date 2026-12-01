@@ -43,7 +43,7 @@ pip install ottoman-ner
 ### From Source
 
 ```bash
-git clone https://github.com/fbkaragoz/ottoman-ner.git
+git clone https://github.com/cdliai/ottoman-ner.git
 cd ottoman-ner
 pip install -e .
 
@@ -191,7 +191,7 @@ Create a training configuration file in JSON format:
     "num_train_epochs": 3,
     "per_device_train_batch_size": 4,
     "learning_rate": 2e-5,
-    "evaluation_strategy": "steps",
+    "eval_strategy": "steps",
     "eval_steps": 100,
     "save_steps": 100,
     "load_best_model_at_end": true,
@@ -276,7 +276,7 @@ If you use Ottoman NER in your research, please cite:
   title={Ottoman NER: A Toolkit for Ottoman Turkish Named Entity Recognition},
   author={Karagöz, Fatih Burak},
   year={2024},
-  url={https://github.com/fbkaragoz/ottoman-ner},
+  url={https://github.com/cdliai/ottoman-ner},
   version={2.0.0}
 }
 ```
